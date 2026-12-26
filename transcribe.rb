@@ -1,29 +1,54 @@
 require 'openai'
+require 'open3'
 
 # THIS IS THE LATEST ONE
 
 # CIRCLE=richmond DATE=2024-04-14 CONTACT=auxhall EVENT=ccp SESSION=11 ruby ~/Desktop/transcribe.rb
 # CIRCLE=columbus DATE=2025-09-06 CONTACT=oorkas EVENT=ccp SESSION=007 ruby ~/Desktop/transcribe.rb
 
-# Mp3 must be rendered to a file called small.mp3 in path with a very low bitrate
+# Whisper rejects uploads over 25MB. Oversized sources are compressed to small.mp3
+# (mono ~48kbps) beside the original, matching the existing low-bitrate convention.
 
 class Transcriber
+  MAX_BYTES = 24 * 1024 * 1024 # leave headroom under Whisper's 25MB limit
+
   attr_reader :text 
 
   def initialize(path)
-  	client = OpenAI::Client.new(access_token: ENV['OPENAI_API_KEY'], request_timeout: 600)
+  	upload_path = ensure_under_limit(path)
+  	client = OpenAI::Client.new(api_key: ENV['OPENAI_API_KEY'], timeout: 600)
 
-  	response = client.audio.translate(
-      parameters: {
-          model: "whisper-1",
-          file: File.open(path, "rb"),
-          prompt: channeling_prompt
-      }
+  	response = client.audio.translations.create(
+      model: "whisper-1",
+      file: File.open(upload_path, "rb"),
+      prompt: channeling_prompt
     )
-    @text = response['text']
+    @text = response.text
   end
 
 private
+  def ensure_under_limit(path)
+    return path if File.size(path) <= MAX_BYTES
+
+    small = File.join(File.dirname(path), 'small.mp3')
+    if File.exist?(small) && File.size(small) <= MAX_BYTES
+      warn "Using existing #{small} (#{File.size(small)} bytes)"
+      return small
+    end
+
+    warn "Compressing #{path} (#{File.size(path)} bytes) → #{small}"
+    cmd = [
+      'ffmpeg', '-y', '-i', path,
+      '-ac', '1', '-ar', '16000', '-b:a', '48k',
+      small
+    ]
+    _stdout, stderr, status = Open3.capture3(*cmd)
+    abort "ffmpeg failed:\n#{stderr}" unless status.success?
+    abort "Compressed file still too large: #{File.size(small)} bytes" if File.size(small) > MAX_BYTES
+
+    small
+  end
+
   def channeling_prompt
 		%Q~You are an editor of information received from entities in the 
 		Confederation of Planets in Service to the One Infinite Creator. Please 
